@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/Formlabs/dns"
+	"golang.org/x/net/ipv4"
+	"golang.org/x/net/ipv6"
 )
 
 var querier = &net.UDPAddr{IP: net.ParseIP("10.35.9.68"), Port: 5353}
@@ -17,6 +19,8 @@ type sentPacket struct {
 	msg   dns.Msg
 	to    *net.UDPAddr
 	group *net.UDPAddr // for a multicast packet sent to one family, that family's group
+	// the interface a multicast packet was limited to, 0 for none
+	ifIndex int
 }
 
 func testEntry(t *testing.T) *ServiceEntry {
@@ -33,8 +37,8 @@ func testServer(t *testing.T) (*Server, *[]sentPacket) {
 	t.Helper()
 	sent := &[]sentPacket{}
 	s := &Server{ttl: 300}
-	s.send = func(buf []byte, addr *net.UDPAddr) error {
-		p := sentPacket{to: addr}
+	s.send = func(buf []byte, addr *net.UDPAddr, ifIndex int) error {
+		p := sentPacket{to: addr, ifIndex: ifIndex}
 		// a multicast packet has no destination host, and the group it went to if it
 		// went to one family only
 		if addr != nil && addr.IP.IsMulticast() {
@@ -293,6 +297,12 @@ func TestResponseHeader(t *testing.T) {
 // the sockets, where truncated queries are held
 func accept(t *testing.T, s *Server, entry *ServiceEntry, query *dns.Msg, from *net.UDPAddr, now time.Time) {
 	t.Helper()
+	acceptOn(t, s, entry, query, from, 0, now)
+}
+
+// acceptOn is accept for a query that arrived on the interface ifIndex
+func acceptOn(t *testing.T, s *Server, entry *ServiceEntry, query *dns.Msg, from *net.UDPAddr, ifIndex int, now time.Time) {
+	t.Helper()
 	buf, err := query.Pack()
 	if err != nil {
 		t.Fatal(err)
@@ -301,6 +311,7 @@ func accept(t *testing.T, s *Server, entry *ServiceEntry, query *dns.Msg, from *
 	if err != nil {
 		t.Fatal(err)
 	}
+	req.ifIndex = ifIndex
 	s.accept(entry, req, now)
 }
 
@@ -409,7 +420,7 @@ func TestAnnouncementsStop(t *testing.T) {
 	var sent []dns.Msg
 	var times []time.Time
 	s := &Server{ttl: 300, announceInterval: interval, initialEntry: entry, shutdownChan: make(chan bool)}
-	s.send = func(buf []byte, addr *net.UDPAddr) error {
+	s.send = func(buf []byte, addr *net.UDPAddr, ifIndex int) error {
 		var m dns.Msg
 		if err := m.Unpack(buf); err != nil {
 			t.Error(err)
@@ -494,7 +505,7 @@ func TestKeepAliveAnnouncements(t *testing.T) {
 	var mu sync.Mutex
 	var times []time.Time
 	s := &Server{ttl: 300, announceInterval: interval, keepAliveInterval: keepAlive, initialEntry: entry, shutdownChan: make(chan bool)}
-	s.send = func(buf []byte, addr *net.UDPAddr) error {
+	s.send = func(buf []byte, addr *net.UDPAddr, ifIndex int) error {
 		mu.Lock()
 		defer mu.Unlock()
 		times = append(times, time.Now())
@@ -601,5 +612,103 @@ func TestMulticastRepliesStayOnTheQuerysFamily(t *testing.T) {
 	}
 	if len(*sent) != 1 || (*sent)[0].to != nil || (*sent)[0].group != nil {
 		t.Errorf("announcement went to group %v, want both", (*sent)[0].group)
+	}
+}
+
+func TestMulticastRepliesStayOnTheQuerysInterface(t *testing.T) {
+	entry := testEntry(t)
+	plain := new(dns.Msg)
+	plain.Question = []dns.Question{question(entry.ServiceName(), dns.TypePTR, false)}
+	tc := browseWithKnownAnswer(entry, "Formlabs Form 4 Other", 300)
+	tc.Question = plain.Question
+	tc.Truncated = true
+	now := time.Now()
+
+	for _, ifIndex := range []int{0, 2, 3} {
+		s, sent := testServer(t)
+		acceptOn(t, s, entry, plain, querier, ifIndex, now)
+		if len(*sent) != 1 || (*sent)[0].ifIndex != ifIndex {
+			t.Errorf("query on interface %d: sent %+v, want 1 reply on that interface", ifIndex, *sent)
+		}
+	}
+
+	// the same querier on two interfaces: neither copy of its truncated query ends the
+	// wait for the other, and known answers count on the interface they arrived on
+	s, sent := testServer(t)
+	acceptOn(t, s, entry, tc, querier, 2, now)
+	acceptOn(t, s, entry, tc, querier, 3, now)
+	if len(*sent) != 0 || len(s.held) != 2 {
+		t.Fatalf("%d replies sent and %d queries held, want 0 and 2", len(*sent), len(s.held))
+	}
+	rest := browseWithKnownAnswer(entry, entry.Instance, 300)
+	rest.Question = nil
+	acceptOn(t, s, entry, rest, querier, 2, now)
+	s.answerHeld(entry, now.Add(time.Second))
+	if len(*sent) != 1 || (*sent)[0].ifIndex != 3 {
+		t.Errorf("sent %+v, want 1 reply on interface 3", *sent)
+	}
+
+	// announcements still go out on every interface
+	s, sent = testServer(t)
+	announcement := new(dns.Msg)
+	s.composeLookupAnswers(entry, announcement, s.ttl)
+	if err := s.multicastResponse(announcement); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 1 || (*sent)[0].ifIndex != 0 {
+		t.Errorf("sent %+v, want 1 announcement on every interface", *sent)
+	}
+}
+
+// The interface a packet arrived on is read from the socket
+func TestArrivalInterface(t *testing.T) {
+	for _, c := range []struct{ network, ip string }{{"udp4", "127.0.0.1"}, {"udp6", "::1"}} {
+		t.Run(c.network, func(t *testing.T) {
+			conn, err := net.ListenUDP(c.network, &net.UDPAddr{IP: net.ParseIP(c.ip)})
+			if err != nil {
+				t.Skip(err)
+			}
+			defer conn.Close()
+			if c.network == "udp4" {
+				err = ipv4.NewPacketConn(conn).SetControlMessage(ipv4.FlagInterface, true)
+			} else {
+				err = ipv6.NewPacketConn(conn).SetControlMessage(ipv6.FlagInterface, true)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			client, err := net.DialUDP(c.network, nil, conn.LocalAddr().(*net.UDPAddr))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			q := new(dns.Msg)
+			q.Question = []dns.Question{question("_formlabs_formule._tcp.local.", dns.TypePTR, false)}
+			buf, err := q.Pack()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client.Write(buf); err != nil {
+				t.Fatal(err)
+			}
+
+			s := &Server{}
+			requests := make(chan *Request, 1)
+			s.waitGroup.Add(1)
+			go s.recv(conn, requests)
+			defer func() {
+				s.shouldShutdown.Store(true)
+				s.waitGroup.Wait()
+			}()
+			select {
+			case r := <-requests:
+				ifi, err := net.InterfaceByIndex(r.ifIndex)
+				if err != nil || ifi.Flags&net.FlagLoopback == 0 {
+					t.Errorf("arrived on interface %d (%v, %v), want the loopback interface", r.ifIndex, ifi, err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Error("no packet received")
+			}
+		})
 	}
 }

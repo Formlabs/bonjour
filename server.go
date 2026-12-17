@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -119,21 +120,22 @@ type Server struct {
 	iface *net.Interface
 	// Interface names on which the groups were joined. Owned by mainloop once it runs.
 	joined4, joined6 map[string]bool
-	// Truncated queries waiting for the rest of their known answers, by querier address,
-	// and the timer for the one due first. Owned by mainloop.
-	held      map[string]*heldQuery
-	heldTimer <-chan time.Time
-	ipv4conn         *net.UDPConn
-	ipv6conn         *net.UDPConn
-	initialEntry     *ServiceEntry
-	shouldShutdown   bool
-	shutdownChan     chan bool
-	waitGroup        sync.WaitGroup
-	shutdownLock     sync.Mutex
-	ttl              uint32
+	// Truncated queries waiting for the rest of their known answers, and the timer for
+	// the one due first. Owned by mainloop.
+	held           map[heldKey]*heldQuery
+	heldTimer      <-chan time.Time
+	ipv4conn       *net.UDPConn
+	ipv6conn       *net.UDPConn
+	initialEntry   *ServiceEntry
+	shouldShutdown atomic.Bool
+	shutdownChan   chan bool
+	waitGroup      sync.WaitGroup
+	shutdownLock   sync.Mutex
+	ttl            uint32
 	// send writes a packet to addr, which is a querier or one of the mDNS groups, or to
-	// both groups when addr is nil
-	send func(buf []byte, addr *net.UDPAddr) error
+	// both groups when addr is nil. A multicast packet leaves on the interface ifIndex, or
+	// on every interface when that is 0.
+	send func(buf []byte, addr *net.UDPAddr, ifIndex int) error
 }
 
 // Constructs server structure
@@ -161,11 +163,17 @@ func newServer(initialEntry *ServiceEntry, iface *net.Interface) (*Server, error
 		if err := errors.Join(p1.SetTTL(255), p1.SetMulticastTTL(255)); err != nil {
 			log.Printf("[ERR] bonjour: Failed to set udp4 socket options: %v", err)
 		}
+		if err := p1.SetControlMessage(ipv4.FlagInterface, true); err != nil {
+			log.Printf("[ERR] bonjour: udp4 queries will be answered on every interface: %v", err)
+		}
 	}
 	if ipv6conn != nil {
 		p2 = ipv6.NewPacketConn(ipv6conn)
 		if err := errors.Join(p2.SetHopLimit(255), p2.SetMulticastHopLimit(255)); err != nil {
 			log.Printf("[ERR] bonjour: Failed to set udp6 socket options: %v", err)
+		}
+		if err := p2.SetControlMessage(ipv6.FlagInterface, true); err != nil {
+			log.Printf("[ERR] bonjour: udp6 queries will be answered on every interface: %v", err)
 		}
 	}
 	s := &Server{
@@ -340,10 +348,9 @@ func (s *Server) shutdown() error {
 
 	s.unregister(s.initialEntry)
 
-	if s.shouldShutdown {
+	if s.shouldShutdown.Swap(true) {
 		return nil
 	}
-	s.shouldShutdown = true
 
 	s.shutdownChan <- true
 	//s.shutdownChanProbe <- true
@@ -362,8 +369,9 @@ func (s *Server) shutdown() error {
 }
 
 type Request struct {
-	from  net.Addr
-	query dns.Msg
+	from    net.Addr
+	ifIndex int // the interface the query arrived on, 0 if unknown
+	query   dns.Msg
 }
 
 // recv is a long running routine to receive packets from an interface
@@ -376,6 +384,8 @@ func (s *Server) recv(c *net.UDPConn, requests chan *Request) {
 
 	f, _ := c.File()
 	fd, _ := syscall.Dup(int(f.Fd()))
+	f.Close()
+	defer syscall.Close(fd)
 
 	// duplicating the fd because c.fd which holds the actual one gets garbage collected
 	e := syscall.SetNonblock(fd, true)
@@ -387,6 +397,7 @@ func (s *Server) recv(c *net.UDPConn, requests chan *Request) {
 		println("Could not set buffer size", e)
 	}
 	buf := make([]byte, 65536)
+	oob := make([]byte, 256)
 	// Interface names by index. Dropped every minute so a renamed or replaced interface is noticed.
 	zones := map[uint32]string{}
 	zonesRead := time.Now()
@@ -394,14 +405,23 @@ func (s *Server) recv(c *net.UDPConn, requests chan *Request) {
 	i := 0
 	bytes := 0
 
-	for !s.shouldShutdown {
-		n, sa, err := syscall.Recvfrom(fd, buf, 0)
+	for !s.shouldShutdown.Load() {
+		n, oobn, _, sa, err := syscall.Recvmsg(fd, buf, oob, 0)
 		var from *net.UDPAddr
+		ifIndex := 0
 		switch sa := sa.(type) {
 		case *syscall.SockaddrInet4:
 			from = &net.UDPAddr{IP: sa.Addr[0:], Port: sa.Port}
+			var cm ipv4.ControlMessage
+			if cm.Parse(oob[:oobn]) == nil {
+				ifIndex = cm.IfIndex
+			}
 		case *syscall.SockaddrInet6:
 			from = &net.UDPAddr{IP: sa.Addr[0:], Port: sa.Port}
+			var cm ipv6.ControlMessage
+			if cm.Parse(oob[:oobn]) == nil {
+				ifIndex = cm.IfIndex
+			}
 			// Unicast replies to link-local sources need the zone to pick the interface
 			if sa.ZoneId != 0 {
 				if time.Since(zonesRead) > time.Minute {
@@ -439,6 +459,7 @@ func (s *Server) recv(c *net.UDPConn, requests chan *Request) {
 		if err != nil {
 			//log.Printf("[ERR] bonjour: Failed to handle query: %v", err)
 		} else {
+			request.ifIndex = ifIndex
 			requests <- request
 		}
 	}
@@ -465,6 +486,13 @@ const (
 	maxHeldQueries   = 64
 )
 
+// heldKey tells held queries apart. A querier that reaches us on two interfaces sends
+// its query and the rest of its known answers on each.
+type heldKey struct {
+	from    string
+	ifIndex int
+}
+
 // heldQuery is a truncated query waiting for the rest of its known answers
 type heldQuery struct {
 	request *Request
@@ -484,8 +512,8 @@ func (s *Server) accept(service *ServiceEntry, request *Request, now time.Time) 
 	if q.Response || q.Opcode != dns.OpcodeQuery || q.Rcode != dns.RcodeSuccess {
 		return
 	}
-	from := request.from.String()
-	if h := s.held[from]; h != nil {
+	key := heldKey{request.from.String(), request.ifIndex}
+	if h := s.held[key]; h != nil {
 		if len(q.Question) == 0 {
 			// the next part of the known-answer list
 			h.request.query.Answer = append(h.request.query.Answer, q.Answer...)
@@ -496,7 +524,7 @@ func (s *Server) accept(service *ServiceEntry, request *Request, now time.Time) 
 			return
 		}
 		// a new query from the querier: the list of the held one is not going to be continued
-		delete(s.held, from)
+		delete(s.held, key)
 		s.handleQuery(service, h.request)
 	}
 	if !q.Truncated || len(q.Question) == 0 || len(s.held) >= maxHeldQueries {
@@ -504,17 +532,17 @@ func (s *Server) accept(service *ServiceEntry, request *Request, now time.Time) 
 		return
 	}
 	if s.held == nil {
-		s.held = map[string]*heldQuery{}
+		s.held = map[heldKey]*heldQuery{}
 	}
-	s.held[from] = &heldQuery{request: request, due: now.Add(truncatedWait), latest: now.Add(truncatedMaxWait)}
+	s.held[key] = &heldQuery{request: request, due: now.Add(truncatedWait), latest: now.Add(truncatedMaxWait)}
 	s.armHeld(now)
 }
 
 // answerHeld answers the held queries whose wait is over at now
 func (s *Server) answerHeld(service *ServiceEntry, now time.Time) {
-	for from, h := range s.held {
+	for key, h := range s.held {
 		if !h.due.After(now) {
-			delete(s.held, from)
+			delete(s.held, key)
 			s.handleQuery(service, h.request)
 		}
 	}
@@ -579,7 +607,7 @@ func (s *Server) handleQuery(service *ServiceEntry, request *Request) error {
 					}
 				} else {
 					// Send mulicast
-					if e := s.multicastReply(&resp, request.from); e != nil {
+					if e := s.multicastReply(&resp, request); e != nil {
 						err = e
 					}
 				}
@@ -827,7 +855,7 @@ func (s *Server) unicastResponse(resp *dns.Msg, from net.Addr) error {
 	if err != nil {
 		return err
 	}
-	return s.send(buf, from.(*net.UDPAddr))
+	return s.send(buf, from.(*net.UDPAddr), 0)
 }
 
 // multicastResponse us used to send a multicast response packet
@@ -837,29 +865,28 @@ func (s *Server) multicastResponse(msg *dns.Msg) error {
 		log.Println("Failed to pack message!")
 		return err
 	}
-	return s.send(buf, nil)
+	return s.send(buf, nil, 0)
 }
 
-// multicastReply multicasts the reply to a query from the address from, to the group
-// of the address family that the query came in on. A querier with both families sends
-// its query on both, and each copy is answered: sending every answer to both groups
-// would put the reply on each of them twice.
-func (s *Server) multicastReply(msg *dns.Msg, from net.Addr) error {
+// multicastReply multicasts the reply to request, on the interface and to the group of
+// the address family that it came in on.
+func (s *Server) multicastReply(msg *dns.Msg, request *Request) error {
 	buf, err := msg.Pack()
 	if err != nil {
 		log.Println("Failed to pack message!")
 		return err
 	}
 	group := ipv6Addr
-	if from.(*net.UDPAddr).IP.To4() != nil {
+	if request.from.(*net.UDPAddr).IP.To4() != nil {
 		group = ipv4Addr
 	}
-	return s.send(buf, group)
+	return s.send(buf, group, request.ifIndex)
 }
 
 // writePacket sends buf to the querier at addr, to the mDNS group addr of one address
-// family, or to the groups of both families when addr is nil
-func (s *Server) writePacket(buf []byte, addr *net.UDPAddr) error {
+// family, or to the groups of both families when addr is nil. A multicast packet leaves
+// on the interface ifIndex, or on every interface when that is 0.
+func (s *Server) writePacket(buf []byte, addr *net.UDPAddr, ifIndex int) error {
 	if addr == nil || addr.IP.IsMulticast() {
 		to4 := addr == nil || addr.IP.To4() != nil
 		to6 := addr == nil || addr.IP.To4() == nil
@@ -870,6 +897,9 @@ func (s *Server) writePacket(buf []byte, addr *net.UDPAddr) error {
 		// to: a Wi-Fi interface is up before it has joined one.
 		sent := false
 		for _, ifi := range s.multicastInterfaces() {
+			if ifIndex != 0 && ifi.Index != ifIndex {
+				continue
+			}
 			const want = net.FlagUp | net.FlagMulticast
 			if ifi.Flags&want != want || ifi.Flags&net.FlagLoopback != 0 {
 				continue
@@ -889,6 +919,9 @@ func (s *Server) writePacket(buf []byte, addr *net.UDPAddr) error {
 		}
 		if sent {
 			return nil
+		}
+		if ifIndex != 0 {
+			return fmt.Errorf("could not multicast on interface %d", ifIndex)
 		}
 		// no interface took the packet: fall back on the routing table's choice
 		if s.ipv4conn != nil && to4 {
