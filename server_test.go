@@ -1,6 +1,7 @@
 package bonjour
 
 import (
+	"errors"
 	"net"
 	"slices"
 	"strings"
@@ -64,7 +65,7 @@ func receive(t *testing.T, s *Server, entry *ServiceEntry, query *dns.Msg, from 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.handleQuery(entry, req); err != nil {
+	if err := s.handleQuery(entry, req, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -711,4 +712,242 @@ func TestArrivalInterface(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A record is multicast at most once a second on an interface and address family
+func TestMulticastRepliesAreRateLimited(t *testing.T) {
+	entry := testEntry(t)
+	ask := func(name string, unicast bool, known ...dns.RR) *dns.Msg {
+		m := new(dns.Msg)
+		m.Question = []dns.Question{question(name, dns.TypeANY, unicast)}
+		m.Answer = known
+		return m
+	}
+	browse, host := ask(entry.ServiceName(), false), ask(entry.HostName, false)
+	addresses := new(dns.Msg)
+	(&Server{}).composeHostAnswers(entry, addresses, 300)
+	// testEntry has one address of each type
+	hostKnowingA := ask(entry.HostName, false, addresses.Answer[0])
+	other := &net.UDPAddr{IP: net.ParseIP("10.35.9.69"), Port: 5353}
+	ipv6Querier := &net.UDPAddr{IP: net.ParseIP("fe80::2"), Port: 5353, Zone: "eth0"}
+	now := time.Now()
+	types := func(rrs []dns.RR) string {
+		var names []string
+		for _, rr := range rrs {
+			names = append(names, dns.TypeToString[rr.Header().Rrtype])
+		}
+		return strings.Join(names, " ")
+	}
+
+	for _, c := range []struct {
+		desc          string
+		first, second *dns.Msg
+		from          *net.UDPAddr
+		ifIndex       int
+		after         time.Duration
+		answer, extra string // the record types in the second reply; no answer for no reply
+	}{
+		{"same query within a second", browse, browse, querier, 2, 900 * time.Millisecond, "", ""},
+		{"another querier within a second", browse, browse, other, 2, 900 * time.Millisecond, "", ""},
+		{"name in another case", browse, ask(strings.ToUpper(entry.ServiceName()), false), querier, 2, 0, "", ""},
+		{"after a second", browse, browse, querier, 2, time.Second, "PTR", "SRV TXT A AAAA"},
+		{"another interface", browse, browse, querier, 3, 0, "PTR", "SRV TXT A AAAA"},
+		{"another address family", browse, browse, ipv6Querier, 2, 0, "PTR", "SRV TXT A AAAA"},
+		{"unicast reply", browse, ask(entry.ServiceName(), true), querier, 2, 0, "PTR", "SRV TXT A AAAA"},
+		{"addresses sent as additional records", browse, host, querier, 2, 0, "", ""},
+		{"addresses sent as answers", host, browse, querier, 2, 0, "PTR", "SRV TXT"},
+		{"a record the first querier knew", hostKnowingA, host, querier, 2, 0, "A", ""},
+	} {
+		s, sent := testServer(t)
+		s.recordInterval = time.Second
+		acceptOn(t, s, entry, c.first, querier, 2, now)
+		if len(*sent) != 1 {
+			t.Fatalf("%s: %d replies to the first query, want 1", c.desc, len(*sent))
+		}
+		*sent = nil
+		acceptOn(t, s, entry, c.second, c.from, c.ifIndex, now.Add(c.after))
+		if c.answer == "" {
+			if len(*sent) != 0 {
+				t.Errorf("%s: %d replies, want 0", c.desc, len(*sent))
+			}
+			continue
+		}
+		if len(*sent) != 1 {
+			t.Errorf("%s: %d replies, want 1", c.desc, len(*sent))
+			continue
+		}
+		if answer, extra := types((*sent)[0].msg.Answer), types((*sent)[0].msg.Extra); answer != c.answer || extra != c.extra {
+			t.Errorf("%s: replied with %q and additional %q, want %q and %q", c.desc, answer, extra, c.answer, c.extra)
+		}
+	}
+
+	// queries that get no reply do not put off the next one: steady queries are
+	// answered every second
+	s, sent := testServer(t)
+	s.recordInterval = time.Second
+	for at := time.Duration(0); at < 3*time.Second; at += 100 * time.Millisecond {
+		acceptOn(t, s, entry, browse, querier, 2, now.Add(at))
+	}
+	if len(*sent) != 3 {
+		t.Errorf("%d replies to queries every 100 ms for 3 s, want 3", len(*sent))
+	}
+
+	// a reply that could not be sent does not count
+	s, sent = testServer(t)
+	s.recordInterval = time.Second
+	send := s.send
+	s.send = func([]byte, *net.UDPAddr, int) error { return errors.New("interface is down") }
+	acceptOn(t, s, entry, browse, querier, 2, now)
+	s.send = send
+	acceptOn(t, s, entry, browse, querier, 2, now)
+	if len(*sent) != 1 {
+		t.Errorf("%d replies after one that failed, want 1", len(*sent))
+	}
+
+	// an added address is sent at once, together with the one just sent
+	s, sent = testServer(t)
+	s.recordInterval = time.Second
+	acceptOn(t, s, entry, host, querier, 2, now)
+	changed := testEntry(t)
+	changed.AddrsIPv4 = append(changed.AddrsIPv4, net.IPv4(10, 35, 15, 51))
+	acceptOn(t, s, changed, host, querier, 2, now)
+	if len(*sent) != 2 || types((*sent)[1].msg.Answer) != "A A" {
+		t.Errorf("%d replies after an address was added, want 2, the second with both IPv4 addresses", len(*sent))
+	}
+}
+
+// Announcements and replies do not repeat each other's records within a second, and
+// traffic on one link does not hold up the announcement on another
+func TestAnnouncementsAreRateLimited(t *testing.T) {
+	entry := testEntry(t)
+	browse, host := new(dns.Msg), new(dns.Msg)
+	browse.Question = []dns.Question{question(entry.ServiceName(), dns.TypePTR, false)}
+	host.Question = []dns.Question{question(entry.HostName, dns.TypeA, false)}
+	links := []link{{ipv4Addr, 2}, {ipv6Addr, 2}, {ipv4Addr, 3}}
+	now := time.Now()
+	announce := func(t *testing.T, s *Server, at time.Time) {
+		t.Helper()
+		if err := s.announce(entry, links, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// the records of a whole announcement: two PTRs, SRV and TXT, and the addresses
+	const answers, extras = 4, 2
+
+	for _, c := range []struct {
+		desc            string
+		query           *dns.Msg
+		after           time.Duration
+		answers, extras int // on the link of the query
+	}{
+		{"after a browse reply", browse, 900 * time.Millisecond, 1, 0},
+		{"after a host reply", host, 900 * time.Millisecond, answers, 0},
+		{"a second after a browse reply", browse, time.Second, answers, extras},
+	} {
+		s, sent := testServer(t)
+		s.recordInterval = time.Second
+		acceptOn(t, s, entry, c.query, querier, 2, now)
+		*sent = nil
+		announce(t, s, now.Add(c.after))
+		if len(*sent) != len(links) {
+			t.Errorf("%s: announced on %d links, want %d", c.desc, len(*sent), len(links))
+			continue
+		}
+		for i, p := range *sent {
+			wantAnswers, wantExtras := answers, extras
+			if i == 0 {
+				wantAnswers, wantExtras = c.answers, c.extras
+			}
+			if p.group != links[i].group || p.ifIndex != links[i].ifIndex || len(p.msg.Answer) != wantAnswers || len(p.msg.Extra) != wantExtras {
+				t.Errorf("%s: announced %d answers and %d additional records to %v on interface %d, want %d and %d to %v on %d", c.desc,
+					len(p.msg.Answer), len(p.msg.Extra), p.group, p.ifIndex, wantAnswers, wantExtras, links[i].group, links[i].ifIndex)
+			}
+		}
+	}
+
+	// a new address is announced also when the rest of the records was just sent
+	s, sent := testServer(t)
+	s.recordInterval = time.Second
+	announce(t, s, now)
+	*sent = nil
+	changed := testEntry(t)
+	changed.AddrsIPv4 = append(changed.AddrsIPv4, net.IPv4(10, 35, 15, 51))
+	if err := s.announce(changed, links[:1], now); err != nil {
+		t.Fatal(err)
+	}
+	if len(*sent) != 1 || countTypes((*sent)[0].msg.Answer)[dns.TypeA] != 2 {
+		t.Errorf("sent %+v, want 1 announcement with both IPv4 addresses", *sent)
+	}
+
+	// replies within a second after an announcement are left out on its links only
+	s, sent = testServer(t)
+	s.recordInterval = time.Second
+	announce(t, s, now)
+	*sent = nil
+	acceptOn(t, s, entry, browse, querier, 2, now.Add(900*time.Millisecond))
+	acceptOn(t, s, entry, browse, querier, 3, now.Add(900*time.Millisecond))
+	if len(*sent) != 0 {
+		t.Errorf("%d replies within a second after an announcement, want 0", len(*sent))
+	}
+	acceptOn(t, s, entry, browse, querier, 4, now.Add(900*time.Millisecond))
+	acceptOn(t, s, entry, browse, querier, 2, now.Add(time.Second))
+	if len(*sent) != 2 {
+		t.Errorf("%d replies on another link and after a second, want 2", len(*sent))
+	}
+
+	// a link on which the announcement failed does not count as sent to
+	s, sent = testServer(t)
+	s.recordInterval = time.Second
+	send := s.send
+	s.send = func(buf []byte, addr *net.UDPAddr, ifIndex int) error {
+		if ifIndex == 3 {
+			return errors.New("interface is down")
+		}
+		return send(buf, addr, ifIndex)
+	}
+	if err := s.announce(entry, links, now); err == nil {
+		t.Error("no error from an announcement that failed on a link")
+	}
+	s.send = send
+	*sent = nil
+	acceptOn(t, s, entry, browse, querier, 2, now)
+	acceptOn(t, s, entry, browse, querier, 3, now)
+	if len(*sent) != 1 || (*sent)[0].ifIndex != 3 {
+		t.Errorf("sent %+v, want 1 reply, on the link that missed the announcement", *sent)
+	}
+}
+
+// Queries that keep some records recent on every link hold up neither the announcements
+// nor the other records in them
+func TestAnnouncementsAreNotStarved(t *testing.T) {
+	entry := testEntry(t)
+	host := new(dns.Msg)
+	host.Question = []dns.Question{question(entry.HostName, dns.TypeA, false)}
+	const interval = 20 * time.Millisecond
+	s, _ := testServer(t)
+	s.announceInterval, s.recordInterval = interval, time.Hour
+	s.initialEntry, s.shutdownChan = entry, make(chan bool)
+	// with an interval of an hour, these stay recent for the whole test
+	acceptOn(t, s, entry, host, querier, 0, time.Now())
+	announced := make(chan int, 10)
+	s.send = func(buf []byte, addr *net.UDPAddr, ifIndex int) error {
+		var m dns.Msg
+		if err := m.Unpack(buf); err != nil {
+			t.Error(err)
+		}
+		announced <- len(m.Answer)
+		return nil
+	}
+	s.waitGroup.Add(1)
+	go s.mainloop(make(chan *ServiceEntry))
+	select {
+	case n := <-announced:
+		if n != 4 {
+			t.Errorf("%d answers announced, want 4", n)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("no announcement while other records are recent")
+	}
+	s.shutdownChan <- true
+	s.waitGroup.Wait()
 }

@@ -124,6 +124,8 @@ type Server struct {
 	// the one due first. Owned by mainloop.
 	held           map[heldKey]*heldQuery
 	heldTimer      <-chan time.Time
+	recordInterval time.Duration
+	recent         []sentRecord
 	ipv4conn       *net.UDPConn
 	ipv6conn       *net.UDPConn
 	initialEntry   *ServiceEntry
@@ -187,6 +189,7 @@ func newServer(initialEntry *ServiceEntry, iface *net.Interface) (*Server, error
 		ttl:               60 * 5,
 		announceInterval:  time.Second,
 		keepAliveInterval: 150 * time.Second,
+		recordInterval:    time.Second,
 		shutdownChan:      make(chan bool),
 		initialEntry:      initialEntry,
 	}
@@ -311,15 +314,7 @@ func (s *Server) mainloop(entries chan *ServiceEntry) {
 			s.joinGroups()
 
 		case <-timer.C:
-			resp := new(dns.Msg)
-			resp.MsgHdr.Response = true
-			resp.MsgHdr.Authoritative = true
-			resp.Answer = []dns.RR{}
-			resp.Extra = []dns.RR{}
-
-			s.composeLookupAnswers(entry, resp, s.ttl)
-
-			if err := s.multicastResponse(resp); err != nil {
+			if err := s.announce(entry, s.links(), time.Now()); err != nil {
 				log.Println("[ERR] bonjour: failed to send announcement:", err.Error())
 			}
 			if remaining > 0 {
@@ -525,10 +520,10 @@ func (s *Server) accept(service *ServiceEntry, request *Request, now time.Time) 
 		}
 		// a new query from the querier: the list of the held one is not going to be continued
 		delete(s.held, key)
-		s.handleQuery(service, h.request)
+		s.handleQuery(service, h.request, now)
 	}
 	if !q.Truncated || len(q.Question) == 0 || len(s.held) >= maxHeldQueries {
-		s.handleQuery(service, request)
+		s.handleQuery(service, request, now)
 		return
 	}
 	if s.held == nil {
@@ -543,7 +538,7 @@ func (s *Server) answerHeld(service *ServiceEntry, now time.Time) {
 	for key, h := range s.held {
 		if !h.due.After(now) {
 			delete(s.held, key)
-			s.handleQuery(service, h.request)
+			s.handleQuery(service, h.request, now)
 		}
 	}
 	s.armHeld(now)
@@ -570,8 +565,83 @@ func minTime(a, b time.Time) time.Time {
 	return b
 }
 
-// handleQuery is used to handle an incoming query
-func (s *Server) handleQuery(service *ServiceEntry, request *Request) error {
+// tracks a record that was multicast
+type sentRecord struct {
+	rr   dns.RR
+	link link
+	at   time.Time
+}
+
+// remember notes the records of msg as multicast on l at now
+func (s *Server) remember(msg *dns.Msg, l link, now time.Time) {
+	for _, rrs := range [][]dns.RR{msg.Answer, msg.Extra} {
+		for _, rr := range rrs {
+			s.recent = append(s.recent, sentRecord{rr, l, now})
+		}
+	}
+}
+
+// forgetOldRecords drops the records that may be multicast again at now
+func (s *Server) forgetOldRecords(now time.Time) {
+	s.recent = slices.DeleteFunc(s.recent, func(r sentRecord) bool {
+		return now.Sub(r.at) >= s.recordInterval
+	})
+}
+
+// suppressRecent removes the records that were just multicast on l (RFC 6762 6). Whoever asks for them has been sent them a moment ago. A querier
+// that missed them asks again: queriers repeat their query after a second.
+func (s *Server) suppressRecent(rrs []dns.RR, l link) []dns.RR {
+	return removeRecords(rrs, func(rr dns.RR) bool {
+		return slices.ContainsFunc(s.recent, func(r sentRecord) bool {
+			return (r.link.group == nil || r.link.group == l.group) && (r.link.ifIndex == 0 || r.link.ifIndex == l.ifIndex) && sameRecord(rr, r.rr)
+		})
+	})
+}
+
+// link is a network to multicast on: an interface and the group of one address family.
+// The zero link stands for all of them.
+type link struct {
+	group   *net.UDPAddr
+	ifIndex int
+}
+
+// announce multicasts the whole record set on links, except for the records that were
+// just multicast there.
+func (s *Server) announce(service *ServiceEntry, links []link, now time.Time) error {
+	if len(links) == 0 {
+		links = []link{{}}
+	}
+	s.forgetOldRecords(now)
+	var errs []error
+	for _, l := range links {
+		resp := new(dns.Msg)
+		resp.MsgHdr.Response = true
+		resp.MsgHdr.Authoritative = true
+		s.composeLookupAnswers(service, resp, s.ttl)
+		resp.Answer = s.suppressRecent(resp.Answer, l)
+		resp.Extra = s.suppressRecent(resp.Extra, l)
+		if len(resp.Answer) == 0 {
+			// only addresses are left, which then are what is announced
+			resp.Answer, resp.Extra = resp.Extra, nil
+		}
+		if len(resp.Answer) == 0 {
+			continue
+		}
+		buf, err := resp.Pack()
+		if err == nil {
+			err = s.send(buf, l.group, l.ifIndex)
+		}
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		s.remember(resp, l, now)
+	}
+	return errors.Join(errs...)
+}
+
+// handleQuery is used to handle a query at the time now
+func (s *Server) handleQuery(service *ServiceEntry, request *Request, now time.Time) error {
 	// RFC 6762 18.3, 18.11: messages with a non-zero opcode or response code are ignored
 	if request.query.Response || request.query.Opcode != dns.OpcodeQuery || request.query.Rcode != dns.RcodeSuccess {
 		return nil
@@ -607,7 +677,7 @@ func (s *Server) handleQuery(service *ServiceEntry, request *Request) error {
 					}
 				} else {
 					// Send mulicast
-					if e := s.multicastReply(&resp, request); e != nil {
+					if e := s.multicastReply(&resp, request, now); e != nil {
 						err = e
 					}
 				}
@@ -870,17 +940,51 @@ func (s *Server) multicastResponse(msg *dns.Msg) error {
 
 // multicastReply multicasts the reply to request, on the interface and to the group of
 // the address family that it came in on.
-func (s *Server) multicastReply(msg *dns.Msg, request *Request) error {
+func (s *Server) multicastReply(msg *dns.Msg, request *Request, now time.Time) error {
+	l := link{ipv6Addr, request.ifIndex}
+	if request.from.(*net.UDPAddr).IP.To4() != nil {
+		l.group = ipv4Addr
+	}
+	s.forgetOldRecords(now)
+	msg.Answer = s.suppressRecent(msg.Answer, l)
+	if len(msg.Answer) == 0 {
+		return nil
+	}
+	msg.Extra = s.suppressRecent(msg.Extra, l)
 	buf, err := msg.Pack()
 	if err != nil {
 		log.Println("Failed to pack message!")
 		return err
 	}
-	group := ipv6Addr
-	if request.from.(*net.UDPAddr).IP.To4() != nil {
-		group = ipv4Addr
+	if err := s.send(buf, l.group, l.ifIndex); err != nil {
+		return err
 	}
-	return s.send(buf, group, request.ifIndex)
+	s.remember(msg, l, now)
+	return nil
+}
+
+// links returns the links to multicast on: those of every interface that is up and has an
+// address. Left to the routing table, a multicast packet leaves on one interface only, and
+// a printer on both Ethernet and Wi-Fi would announce itself and answer on just one of
+// them. An interface without an address of a family is not on a network to send to: a Wi-Fi
+// interface is up before it has joined one.
+func (s *Server) links() []link {
+	var links []link
+	for _, ifi := range s.multicastInterfaces() {
+		const want = net.FlagUp | net.FlagMulticast
+		if ifi.Flags&want != want || ifi.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, _ := ifi.Addrs()
+		has4, has6 := addressFamilies(addrs)
+		if s.p4 != nil && has4 {
+			links = append(links, link{ipv4Addr, ifi.Index})
+		}
+		if s.p6 != nil && has6 {
+			links = append(links, link{ipv6Addr, ifi.Index})
+		}
+	}
+	return links
 }
 
 // writePacket sends buf to the querier at addr, to the mDNS group addr of one address
@@ -890,29 +994,18 @@ func (s *Server) writePacket(buf []byte, addr *net.UDPAddr, ifIndex int) error {
 	if addr == nil || addr.IP.IsMulticast() {
 		to4 := addr == nil || addr.IP.To4() != nil
 		to6 := addr == nil || addr.IP.To4() == nil
-		// Multicast on every interface that is up and has an address. Left to the
-		// routing table, a multicast packet leaves on one interface only, and a printer
-		// on both Ethernet and Wi-Fi would announce itself and answer on just one of
-		// them. An interface without an address of a family is not on a network to send
-		// to: a Wi-Fi interface is up before it has joined one.
 		sent := false
-		for _, ifi := range s.multicastInterfaces() {
-			if ifIndex != 0 && ifi.Index != ifIndex {
+		for _, l := range s.links() {
+			if ifIndex != 0 && l.ifIndex != ifIndex {
 				continue
 			}
-			const want = net.FlagUp | net.FlagMulticast
-			if ifi.Flags&want != want || ifi.Flags&net.FlagLoopback != 0 {
-				continue
-			}
-			addrs, _ := ifi.Addrs()
-			has4, has6 := addressFamilies(addrs)
-			if s.p4 != nil && has4 && to4 {
-				if _, err := s.p4.WriteTo(buf, &ipv4.ControlMessage{IfIndex: ifi.Index}, ipv4Addr); err == nil {
+			if l.group == ipv4Addr && to4 {
+				if _, err := s.p4.WriteTo(buf, &ipv4.ControlMessage{IfIndex: l.ifIndex}, ipv4Addr); err == nil {
 					sent = true
 				}
 			}
-			if s.p6 != nil && has6 && to6 {
-				if _, err := s.p6.WriteTo(buf, &ipv6.ControlMessage{IfIndex: ifi.Index}, ipv6Addr); err == nil {
+			if l.group == ipv6Addr && to6 {
+				if _, err := s.p6.WriteTo(buf, &ipv6.ControlMessage{IfIndex: l.ifIndex}, ipv6Addr); err == nil {
 					sent = true
 				}
 			}
@@ -963,18 +1056,22 @@ func addressFamilies(addrs []net.Addr) (has4, has6 bool) {
 }
 
 // suppressKnown removes the answers that known holds with at least half our TTL (RFC 6762 7.1).
-// A unique record stays when another record of its set does: the cache-flush bit on the
-// one we send would make its receivers drop the ones we left out (RFC 6762 10.2).
 func suppressKnown(answers, known []dns.RR) []dns.RR {
-	isKnown := func(rr dns.RR) bool {
+	return removeRecords(answers, func(rr dns.RR) bool {
 		return slices.ContainsFunc(known, func(ka dns.RR) bool {
 			return ka.Header().Ttl >= rr.Header().Ttl/2 && sameRecord(rr, ka)
 		})
-	}
-	unknown := slices.DeleteFunc(slices.Clone(answers), isKnown)
-	return slices.DeleteFunc(answers, func(rr dns.RR) bool {
-		return isKnown(rr) && (isShared(rr) || !slices.ContainsFunc(unknown, func(u dns.RR) bool {
-			return u.Header().Rrtype == rr.Header().Rrtype && canonicalName(u.Header().Name) == canonicalName(rr.Header().Name)
+	})
+}
+
+// removeRecords removes the records of rrs for which unneeded returns true. A unique
+// record stays when another record of its set does: the cache-flush bit on the one we send
+// would make its receivers drop the ones we left out (RFC 6762 10.2).
+func removeRecords(rrs []dns.RR, unneeded func(dns.RR) bool) []dns.RR {
+	needed := slices.DeleteFunc(slices.Clone(rrs), unneeded)
+	return slices.DeleteFunc(rrs, func(rr dns.RR) bool {
+		return unneeded(rr) && (isShared(rr) || !slices.ContainsFunc(needed, func(n dns.RR) bool {
+			return n.Header().Rrtype == rr.Header().Rrtype && canonicalName(n.Header().Name) == canonicalName(rr.Header().Name)
 		}))
 	})
 }
